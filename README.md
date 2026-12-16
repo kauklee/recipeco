@@ -7,8 +7,10 @@ A native Android recipe organizer built with Kotlin and Jetpack Compose.
 - Browse recipes by color-coded categories, with Default, Chicken, Fish, Noodles, and Chinese included.
 - Create new categories and choose a color and emoji for each.
 - Add, edit, search, and browse recipes.
+- Select multiple recipes in a category to move them together or delete them with confirmation.
 - Organize ingredients into named sections and check ingredients off while cooking.
 - Record cooking time, servings, step-by-step directions, and optional notes.
+- Add a photo to a recipe and show it at the top of its detail page; category recipe lists use a two-column square photo/name grid.
 
 ## Build
 

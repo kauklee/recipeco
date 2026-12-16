@@ -19,7 +19,8 @@ internal data class Recipe(
     val sections: List<IngredientSection>,
     val steps: List<String>,
     val notes: String = "",
-    val photoUri: String = ""
+    val photoUri: String = "",
+    val id: String = java.util.UUID.randomUUID().toString()
 )
 
 internal val defaultCategories = listOf(
@@ -58,6 +59,7 @@ internal fun loadCategories(preferences: SharedPreferences): List<FoodCategory> 
     }.getOrDefault(defaultCategories)
 }
 
+
 internal fun saveCategories(preferences: SharedPreferences, categories: List<FoodCategory>) {
     val array = JSONArray()
     categories.forEach { category ->
@@ -79,7 +81,7 @@ internal fun loadRecipes(preferences: SharedPreferences): List<Recipe> {
             }
             val stepsJson = item.getJSONArray("steps")
             Recipe(item.getString("title"), item.getString("category"), item.optString("time"), item.optInt("servings", 2), sections,
-                (0 until stepsJson.length()).map(stepsJson::getString), item.optString("notes"), item.optString("photoUri"))
+                (0 until stepsJson.length()).map(stepsJson::getString), item.optString("notes"), item.optString("photoUri"), item.optString("id").ifBlank { java.util.UUID.randomUUID().toString() })
         } }
     }.getOrDefault(initialRecipes)
 }
@@ -91,7 +93,7 @@ internal fun saveRecipes(preferences: SharedPreferences, recipes: List<Recipe>) 
         recipe.sections.forEach { section -> sections.put(JSONObject().put("name", section.name).put("lines", JSONArray(section.lines))) }
         array.put(JSONObject().put("title", recipe.title).put("category", recipe.category)
             .put("time", recipe.time).put("servings", recipe.servings).put("sections", sections).put("steps", JSONArray(recipe.steps))
-            .put("notes", recipe.notes).put("photoUri", recipe.photoUri))
+            .put("notes", recipe.notes).put("photoUri", recipe.photoUri).put("id", recipe.id))
     }
     preferences.edit().putString("recipes", array.toString()).apply()
 }

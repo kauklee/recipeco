@@ -1,17 +1,26 @@
 package com.recipecollector
 
 import android.content.Intent
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import java.io.File
+import java.io.FileOutputStream
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,6 +31,7 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FavoriteBorder
@@ -34,16 +44,20 @@ import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
+import androidx.core.content.FileProvider
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import io.noties.markwon.Markwon
+import android.widget.TextView
 
 private val Cream = Color(0xFFF8F6F0)
 private val Ink = Color(0xFF26362F)
@@ -51,6 +65,21 @@ private val Green = Color(0xFF426B54)
 private val SectionRed = Color(0xFFB3261E)
 private val Muted = Color(0xFF778079)
 private val Line = Color(0xFFE9E5DB)
+
+private fun persistPhoto(context: Context, source: Uri): Uri? = runCatching {
+    val directory = File(context.filesDir, "recipe_photos").apply { mkdirs() }
+    val destination = File(directory, "recipe_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}.jpg")
+    context.contentResolver.openInputStream(source)?.use { input -> destination.outputStream().use { output -> input.copyTo(output) } }
+        ?: error("Unable to read the selected photo")
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destination)
+}.getOrNull()
+
+private fun persistPhoto(context: Context, bitmap: Bitmap): Uri? = runCatching {
+    val directory = File(context.filesDir, "recipe_photos").apply { mkdirs() }
+    val destination = File(directory, "recipe_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}.jpg")
+    FileOutputStream(destination).use { output -> bitmap.compress(Bitmap.CompressFormat.JPEG, 92, output) }
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destination)
+}.getOrNull()
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { RecipeCollectorApp() } }
@@ -103,9 +132,10 @@ private fun RecipeCollectorApp() {
     }
     var ocrCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showScanSource by remember { mutableStateOf(false) }
+    var scanDialogIsForPhoto by remember { mutableStateOf(false) }
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            editingPhoto = uris.first().toString()
+            editingPhoto = persistPhoto(appContext, uris.first())?.toString() ?: uris.first().toString()
             val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             val tasks = uris.mapNotNull { uri ->
                 runCatching { recognizer.process(InputImage.fromFilePath(appContext, uri)) }.getOrNull()
@@ -129,37 +159,59 @@ private fun RecipeCollectorApp() {
             }
         }
     }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) {
-            runCatching { android.provider.MediaStore.Images.Media.insertImage(appContext.contentResolver, bitmap, "Recipe Collector", null) }
-                .getOrNull()?.let { editingPhoto = it }
-            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            recognizer.process(InputImage.fromBitmap(bitmap, 0)).addOnSuccessListener { text ->
-                ocrCallback?.invoke(text.text); toast = if (text.text.isBlank()) "Photo added. No text found to read." else "Text read from photo"; recognizer.close()
-            }.addOnFailureListener { toast = "Photo added, but text could not be read"; recognizer.close() }
+    val recipePhotoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            editingPhoto = persistPhoto(appContext, uri)?.toString() ?: uri.toString()
+            toast = "Recipe photo added"
         }
     }
-    fun requestScan(onText: (String) -> Unit) { ocrCallback = onText; showScanSource = true }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        if (bitmap != null) {
+            editingPhoto = persistPhoto(appContext, bitmap)?.toString()
+            val textCallback = ocrCallback
+            if (textCallback == null) {
+                toast = if (editingPhoto != null) "Recipe photo added" else "Could not save recipe photo"
+            } else {
+                val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                recognizer.process(InputImage.fromBitmap(bitmap, 0)).addOnSuccessListener { text ->
+                    textCallback.invoke(text.text); toast = if (text.text.isBlank()) "Photo added. No text found to read." else "Text read from photo"; recognizer.close()
+                }.addOnFailureListener { toast = "Photo added, but text could not be read"; recognizer.close() }
+            }
+        }
+    }
+    fun requestScan(onText: (String) -> Unit) { ocrCallback = onText; scanDialogIsForPhoto = false; showScanSource = true }
+    fun requestPhoto() { ocrCallback = null; scanDialogIsForPhoto = true; showScanSource = true }
     fun takePhoto() { showScanSource = false; camera.launch(null) }
 
     MaterialTheme(colorScheme = lightColorScheme(primary = Green, onPrimary = Color.White, background = Cream, surface = Cream, onSurface = Ink)) {
         Scaffold(containerColor = Cream, snackbarHost = { SnackbarHost(snackbar) }) { pad ->
             Column(Modifier.fillMaxSize().padding(pad)) {
                 when {
-                    editing -> RecipeEditor(selectedRecipe, categories.map { it.name }, onBack = { editing = false }, onScan = ::requestScan, onSave = { recipe ->
-                        val saved = recipe.copy(photoUri = editingPhoto ?: selectedRecipe?.photoUri.orEmpty())
+                    editing -> RecipeEditor(selectedRecipe, categories.map { it.name }, onBack = { editing = false }, onScan = ::requestScan, onAddPhoto = ::requestPhoto, onSave = { recipe ->
+                        val saved = recipe.copy(id = selectedRecipe?.id ?: recipe.id, photoUri = editingPhoto ?: selectedRecipe?.photoUri.orEmpty())
                         recipes = if (selectedRecipe == null) recipes + saved else recipes.map {
-                            if (it.title == selectedRecipe?.title && it.category == selectedRecipe?.category) saved else it
+                            if (it.id == selectedRecipe?.id) saved else it
                         }
                         selectedRecipe = saved; editingPhoto = null; selectedCategory = saved.category; editing = false; toast = "Recipe saved"
                     })
                     selectedRecipe != null -> RecipeDetail(selectedRecipe!!, categories, onBack = { selectedRecipe = null }, onEdit = { editingPhoto = selectedRecipe?.photoUri; editing = true }, onCategoryChange = { newCategory ->
                         val oldRecipe = selectedRecipe!!
                         val moved = oldRecipe.copy(category = newCategory)
-                        recipes = recipes.map { if (it.title == oldRecipe.title && it.category == oldRecipe.category) moved else it }
+                        recipes = recipes.map { if (it.id == oldRecipe.id) moved else it }
                         selectedRecipe = moved; selectedCategory = newCategory; toast = "Recipe moved to $newCategory"
                     }, onExport = { recipe -> pendingExportRecipe = recipe; exportLauncher.launch("${recipe.title.replace(Regex("[^A-Za-z0-9 _-]"), "").ifBlank { "Recipe" }}.recipe.txt") })
-                    selectedCategory != null -> RecipeListScreen(selectedCategory!!, recipes.filter { it.category == selectedCategory && it.title.contains(query, true) }, query, { query = it }, { selectedRecipe = it }, { selectedRecipe = null; editingPhoto = null; editing = true }, { selectedCategory = null })
+                    selectedCategory != null -> RecipeListScreen(
+                        category = selectedCategory!!,
+                        recipes = recipes.filter { it.category == selectedCategory && it.title.contains(query, true) },
+                        categories = categories,
+                        query = query,
+                        onQuery = { query = it },
+                        onRecipe = { selectedRecipe = it },
+                        onAdd = { selectedRecipe = null; editingPhoto = null; editing = true },
+                        onBack = { selectedCategory = null },
+                        onDeleteRecipes = { selected -> recipes = recipes.filterNot { it.id in selected }; toast = "${selected.size} recipes deleted" },
+                        onMoveRecipes = { selected, target -> recipes = recipes.map { if (it.id in selected) it.copy(category = target) else it }; toast = "${selected.size} recipes moved to $target" }
+                    )
                     else -> HomeScreen(categories, recipes, query, { query = it }, { selectedCategory = it }, { creatingCategory = true }, { selectedRecipe = it }, { selectedRecipe = null; editingPhoto = null; editing = true }, { importLauncher.launch(arrayOf("text/plain", "text/*")) })
                 }
             }
@@ -168,11 +220,14 @@ private fun RecipeCollectorApp() {
     if (showScanSource) {
         AlertDialog(
             onDismissRequest = { showScanSource = false },
-            title = { Text("Scan recipe text", color = Ink, fontWeight = FontWeight.Bold) },
-            text = { Text("Take a new photo, or select several recipe photos and screenshots from your library.", color = Muted) },
+            title = { Text(if (scanDialogIsForPhoto) "Add recipe photo" else "Scan recipe text", color = Ink, fontWeight = FontWeight.Bold) },
+            text = { Text(if (scanDialogIsForPhoto) "Take a photo or choose an existing image for this recipe." else "Take a new photo, or select several recipe photos and screenshots from your library.", color = Muted) },
             confirmButton = {
-                TextButton(onClick = { showScanSource = false; photoPicker.launch("image/*") }) {
-                    Icon(Icons.Default.Image, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Choose photos")
+                TextButton(onClick = {
+                    showScanSource = false
+                    if (scanDialogIsForPhoto) recipePhotoPicker.launch("image/*") else photoPicker.launch("image/*")
+                }) {
+                    Icon(Icons.Default.Image, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(if (scanDialogIsForPhoto) "Choose photo" else "Choose photos")
                 }
             },
             dismissButton = {
@@ -246,27 +301,123 @@ private fun HomeScreen(categories: List<FoodCategory>, recipes: List<Recipe>, qu
 }
 
 @Composable
-private fun RecipeRow(recipe: Recipe, onClick: (Recipe) -> Unit) {
+private fun RecipeRow(recipe: Recipe, onClick: (Recipe) -> Unit, selectionMode: Boolean = false, selected: Boolean = false, onToggleSelection: () -> Unit = {}) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val thumbnail = remember(recipe.photoUri) {
         if (recipe.photoUri.isBlank()) null
         else runCatching { context.contentResolver.openInputStream(Uri.parse(recipe.photoUri))?.use { BitmapFactory.decodeStream(it) } }.getOrNull()
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 6.dp).background(Color.White, RoundedCornerShape(18.dp)).clickable { onClick(recipe) }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+    val rowAction = if (selectionMode) Modifier.toggleable(value = selected, role = Role.Checkbox) { onToggleSelection() } else Modifier.clickable { onClick(recipe) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 6.dp).background(Color.White, RoundedCornerShape(18.dp)).then(rowAction).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (selectionMode) Checkbox(checked = selected, onCheckedChange = null, modifier = Modifier.size(36.dp))
         if (thumbnail != null) androidx.compose.foundation.Image(thumbnail.asImageBitmap(), null, Modifier.size(60.dp).clip(RoundedCornerShape(14.dp)), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-        Column(Modifier.weight(1f).padding(start = if (thumbnail != null) 13.dp else 0.dp)) { Text(recipe.title, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis); Spacer(Modifier.height(4.dp)); Text("${recipe.time}  ·  ${recipe.category}", color = Muted, fontSize = 12.sp) }
+        Column(Modifier.weight(1f).padding(start = if (thumbnail != null || selectionMode) 8.dp else 0.dp)) { Text(recipe.title, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis); Spacer(Modifier.height(4.dp)); Text("${recipe.time}  ·  ${recipe.category}", color = Muted, fontSize = 12.sp) }
         Icon(Icons.Default.ChevronRight, null, tint = Muted)
     }
 }
 
 @Composable
-private fun RecipeListScreen(category: String, recipes: List<Recipe>, query: String, onQuery: (String) -> Unit, onRecipe: (Recipe) -> Unit, onAdd: () -> Unit, onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        BrandHeader(category, "${recipes.size} recipes in your collection", onBack, action = { IconButton(onClick = onAdd) { Icon(Icons.Default.Add, "Add recipe", tint = Green) } })
-        SearchBar(query, onQuery)
-        if (recipes.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { Column(horizontalAlignment = Alignment.CenterHorizontally) { Text("🍽️", fontSize = 48.sp); Spacer(Modifier.height(12.dp)); Text("No recipes here yet", fontSize = 17.sp, fontWeight = FontWeight.SemiBold); Text("Add your first one to get started", color = Muted); Spacer(Modifier.height(12.dp)); Button(onAdd, colors = ButtonDefaults.buttonColors(containerColor = Green)) { Text("Add recipe") } } }
-        else LazyColumn(contentPadding = PaddingValues(top = 16.dp, bottom = 20.dp)) { items(recipes) { RecipeRow(it, onRecipe) } }
+private fun RecipeGridCard(recipe: Recipe, selectionMode: Boolean, selected: Boolean, onOpen: () -> Unit, onToggleSelection: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val photo = remember(recipe.photoUri) {
+        if (recipe.photoUri.isBlank()) null
+        else runCatching { context.contentResolver.openInputStream(Uri.parse(recipe.photoUri))?.use { BitmapFactory.decodeStream(it) } }.getOrNull()
     }
+    Card(
+        onClick = { if (selectionMode) onToggleSelection() else onOpen() },
+        modifier = Modifier.fillMaxWidth().aspectRatio(0.95f),
+        shape = RoundedCornerShape(20.dp),
+        border = androidx.compose.foundation.BorderStroke(if (selected) 2.dp else 1.dp, if (selected) Green else Line),
+        colors = CardDefaults.cardColors(containerColor = Color.White)
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            if (photo != null) {
+                androidx.compose.foundation.Image(photo.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+            } else {
+                Box(Modifier.fillMaxSize().padding(18.dp), Alignment.Center) {
+                    Text(recipe.title, color = Ink, fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, textAlign = androidx.compose.ui.text.style.TextAlign.Center, maxLines = 5, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            if (selectionMode) {
+                Box(Modifier.align(Alignment.TopEnd).padding(6.dp).background(Color.White.copy(alpha = .94f), CircleShape)) {
+                    Checkbox(checked = selected, onCheckedChange = null)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecipeListScreen(
+    category: String,
+    recipes: List<Recipe>,
+    categories: List<FoodCategory>,
+    query: String,
+    onQuery: (String) -> Unit,
+    onRecipe: (Recipe) -> Unit,
+    onAdd: () -> Unit,
+    onBack: () -> Unit,
+    onDeleteRecipes: (Set<String>) -> Unit,
+    onMoveRecipes: (Set<String>, String) -> Unit
+) {
+    var selectionMode by remember(category) { mutableStateOf(false) }
+    var selectedRecipeIds by remember(category) { mutableStateOf(setOf<String>()) }
+    var showDeleteConfirmation by remember { mutableStateOf(false) }
+    var showMoveMenu by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize()) {
+        BrandHeader(category, "${recipes.size} recipes in your collection", onBack, action = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (recipes.isNotEmpty()) TextButton(onClick = {
+                    selectionMode = !selectionMode
+                    selectedRecipeIds = emptySet()
+                }) { Text(if (selectionMode) "Cancel" else "Select", color = Green) }
+                IconButton(onClick = onAdd) { Icon(Icons.Default.Add, "Add recipe", tint = Green) }
+            }
+        })
+        SearchBar(query, onQuery)
+        if (selectionMode) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("${selectedRecipeIds.size} selected", Modifier.weight(1f), color = Muted, fontSize = 13.sp)
+                Box {
+                    TextButton(enabled = selectedRecipeIds.isNotEmpty(), onClick = { showMoveMenu = true }) { Text("Move to category", color = Green) }
+                    DropdownMenu(expanded = showMoveMenu, onDismissRequest = { showMoveMenu = false }) {
+                        categories.filter { it.name != category }.forEach { target ->
+                            DropdownMenuItem(text = { Text(target.name) }, onClick = {
+                                showMoveMenu = false
+                                onMoveRecipes(selectedRecipeIds, target.name)
+                                selectedRecipeIds = emptySet(); selectionMode = false
+                            })
+                        }
+                    }
+                }
+                IconButton(enabled = selectedRecipeIds.isNotEmpty(), onClick = { showDeleteConfirmation = true }) {
+                    Icon(Icons.Default.Delete, "Delete selected recipes", tint = if (selectedRecipeIds.isNotEmpty()) SectionRed else Muted)
+                }
+            }
+        }
+        if (recipes.isEmpty()) Box(Modifier.fillMaxSize(), Alignment.Center) { Column(horizontalAlignment = Alignment.CenterHorizontally) { Text("🍽️", fontSize = 48.sp); Spacer(Modifier.height(12.dp)); Text("No recipes here yet", fontSize = 17.sp, fontWeight = FontWeight.SemiBold); Text("Add your first one to get started", color = Muted); Spacer(Modifier.height(12.dp)); Button(onAdd, colors = ButtonDefaults.buttonColors(containerColor = Green)) { Text("Add recipe") } } }
+        else LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 22.dp, top = 8.dp, end = 22.dp, bottom = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            gridItems(recipes, key = { it.id }) { recipe ->
+                RecipeGridCard(recipe, selectionMode, recipe.id in selectedRecipeIds, onOpen = { onRecipe(recipe) }) {
+                    selectedRecipeIds = if (recipe.id in selectedRecipeIds) selectedRecipeIds - recipe.id else selectedRecipeIds + recipe.id
+                }
+            }
+        }
+    }
+    if (showDeleteConfirmation) AlertDialog(
+        onDismissRequest = { showDeleteConfirmation = false },
+        title = { Text("Delete ${selectedRecipeIds.size} recipes?") },
+        text = { Text("The selected recipes will be permanently removed from this device.") },
+        confirmButton = { TextButton(onClick = { showDeleteConfirmation = false; onDeleteRecipes(selectedRecipeIds); selectedRecipeIds = emptySet(); selectionMode = false }) { Text("Delete", color = SectionRed) } },
+        dismissButton = { TextButton(onClick = { showDeleteConfirmation = false }) { Text("Cancel", color = Muted) } },
+        containerColor = Cream
+    )
 }
 
 @Composable
@@ -311,13 +462,13 @@ private fun RecipeDetail(recipe: Recipe, categories: List<FoodCategory>, onBack:
             recipe.sections.forEach { section ->
                 Text(section.name, Modifier.padding(start = 22.dp, top = 14.dp, bottom = 4.dp), color = Green, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 section.lines.forEach { item ->
-                    if (item.trimStart().startsWith("##")) {
-                        Text(item.trimStart().removePrefix("##").trim(), Modifier.fillMaxWidth().padding(start = 22.dp, top = 10.dp, end = 22.dp, bottom = 3.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = SectionRed)
+                    if (isRedSectionHeader(item)) {
+                        MarkdownText(item, Modifier.padding(start = 22.dp, top = 10.dp, end = 22.dp, bottom = 3.dp), color = SectionRed, fontSize = 16.sp)
                     } else {
                         val isChecked = item in checked
                         Row(Modifier.fillMaxWidth().clickable { checked = if (isChecked) checked - item else checked + item }.padding(horizontal = 22.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                             Box(Modifier.size(22.dp).border(1.5.dp, if (isChecked) Green else Line, RoundedCornerShape(7.dp)).background(if (isChecked) Green else Color.Transparent, RoundedCornerShape(7.dp)), Alignment.Center) { if (isChecked) Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(15.dp)) }
-                            Text(item, Modifier.padding(start = 12.dp), fontSize = 14.sp, color = if (isChecked) Muted else Ink)
+                            MarkdownText(item, Modifier.padding(start = 12.dp).weight(1f), color = if (isChecked) Muted else Ink, fontSize = 14.sp)
                         }
                     }
                 }
@@ -325,15 +476,36 @@ private fun RecipeDetail(recipe: Recipe, categories: List<FoodCategory>, onBack:
         }
         item { HorizontalDivider(color = Line, modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp)); Text("Directions", Modifier.padding(horizontal = 22.dp, vertical = 8.dp), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink) }
         items(recipe.steps.withIndex().toList()) { (index, step) ->
-            if (step.trimStart().startsWith("##")) {
-                Text(step.trimStart().removePrefix("##").trim(), Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 10.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold, color = SectionRed)
+            if (isRedSectionHeader(step)) {
+                MarkdownText(step, Modifier.padding(horizontal = 22.dp, vertical = 10.dp), color = SectionRed, fontSize = 16.sp)
             } else {
-                val stepNumber = recipe.steps.take(index + 1).count { !it.trimStart().startsWith("##") }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 10.dp), verticalAlignment = Alignment.Top) { Box(Modifier.size(30.dp).background(Color(0xFFE4EBDD), CircleShape), Alignment.Center) { Text("$stepNumber", color = Green, fontWeight = FontWeight.Bold, fontSize = 13.sp) }; Text(step, Modifier.weight(1f).padding(start = 13.dp, top = 4.dp), fontSize = 14.sp, lineHeight = 21.sp, color = Ink) }
+                val stepNumber = recipe.steps.take(index + 1).count { !isRedSectionHeader(it) }
+                val stepMarkdown = step.replace(Regex("^\\s*\\d+[.)]\\s+"), "")
+                Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 10.dp), verticalAlignment = Alignment.Top) { Box(Modifier.size(30.dp).background(Color(0xFFE4EBDD), CircleShape), Alignment.Center) { Text("$stepNumber", color = Green, fontWeight = FontWeight.Bold, fontSize = 13.sp) }; MarkdownText(stepMarkdown, Modifier.weight(1f).padding(start = 13.dp, top = 4.dp), color = Ink, fontSize = 14.sp) }
             }
         }
-        if (recipe.notes.isNotBlank()) item { Column(Modifier.padding(horizontal = 22.dp, vertical = 12.dp).fillMaxWidth().background(Color(0xFFF2EBD8), RoundedCornerShape(16.dp)).padding(16.dp)) { Text("A little note", color = Green, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(5.dp)); Text(recipe.notes, color = Ink, fontSize = 14.sp, lineHeight = 20.sp) } }
+        if (recipe.notes.isNotBlank()) item { Column(Modifier.padding(horizontal = 22.dp, vertical = 12.dp).fillMaxWidth().background(Color(0xFFF2EBD8), RoundedCornerShape(16.dp)).padding(16.dp)) { Text("A little note", color = Green, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(5.dp)); MarkdownText(recipe.notes, color = Ink, fontSize = 14.sp) } }
     }
+}
+
+private fun isRedSectionHeader(markdown: String): Boolean {
+    val line = markdown.trimStart()
+    return line == "##" || line.startsWith("## ") || line.startsWith("##\t")
+}
+
+@Composable
+private fun MarkdownText(markdown: String, modifier: Modifier = Modifier, color: Color = Ink, fontSize: TextUnit = 14.sp) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val renderer = remember(context) { Markwon.builder(context).build() }
+    AndroidView(
+        modifier = modifier.fillMaxWidth(),
+        factory = { viewContext -> TextView(viewContext).apply { setTextColor(color.toArgb()); textSize = fontSize.value } },
+        update = { textView ->
+            textView.setTextColor(color.toArgb())
+            textView.textSize = fontSize.value
+            renderer.setMarkdown(textView, markdown)
+        }
+    )
 }
 
 @Composable
@@ -341,7 +513,7 @@ private fun InfoChip(icon: androidx.compose.ui.graphics.vector.ImageVector, text
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RecipeEditor(recipe: Recipe?, categories: List<String>, onBack: () -> Unit, onScan: ((String) -> Unit) -> Unit, onSave: (Recipe) -> Unit) {
+private fun RecipeEditor(recipe: Recipe?, categories: List<String>, onBack: () -> Unit, onScan: ((String) -> Unit) -> Unit, onAddPhoto: () -> Unit, onSave: (Recipe) -> Unit) {
     var title by remember { mutableStateOf(recipe?.title ?: "") }; var category by remember { mutableStateOf(recipe?.category ?: categories.firstOrNull().orEmpty()) }; var time by remember { mutableStateOf(recipe?.time ?: "30 min") }; var servings by remember { mutableStateOf((recipe?.servings ?: 2).toString()) }; var notes by remember { mutableStateOf(recipe?.notes ?: "") }
     var sections by remember { mutableStateOf(recipe?.sections ?: listOf(IngredientSection("Ingredients", emptyList()))) }; var stepsText by remember { mutableStateOf(recipe?.steps?.joinToString("\n") ?: "") }; var expandedCategory by remember { mutableStateOf(false) }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 30.dp)) {
@@ -371,7 +543,10 @@ private fun RecipeEditor(recipe: Recipe?, categories: List<String>, onBack: () -
                 TextButton(onClick = { onScan { stepsText = listOf(stepsText, it).filter { part -> part.isNotBlank() }.joinToString("\n") } }) { Icon(Icons.Default.CameraAlt, null, modifier = Modifier.size(17.dp)); Text("Scan directions") }
                 Spacer(Modifier.height(12.dp)); EditorSectionTitle("NOTES & PHOTOS", "Add personal touches")
                 OutlinedTextField(notes, { notes = it }, Modifier.fillMaxWidth().heightIn(min = 88.dp), label = { Text("Notes (optional)") }, placeholder = { Text("Substitutions, memories, serving ideas…") }, shape = RoundedCornerShape(14.dp), colors = fieldColors())
-                Row(verticalAlignment = Alignment.CenterVertically) { OutlinedButton(onClick = { onScan { scanned -> notes = listOf(notes, scanned).filter { it.isNotBlank() }.joinToString("\n") } }, shape = RoundedCornerShape(12.dp)) { Icon(Icons.Default.Image, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text("Photo / scan") }; Text("Photo text can be added to notes", Modifier.padding(start = 10.dp), fontSize = 12.sp, color = Muted) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = onAddPhoto, shape = RoundedCornerShape(12.dp)) { Icon(Icons.Default.Image, null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(7.dp)); Text("Add recipe photo") }
+                    TextButton(onClick = { onScan { scanned -> notes = listOf(notes, scanned).filter { it.isNotBlank() }.joinToString("\n") } }) { Icon(Icons.Default.CameraAlt, null, modifier = Modifier.size(17.dp)); Text("Scan notes") }
+                }
                 Spacer(Modifier.height(14.dp)); Button(onClick = { if (title.isNotBlank()) onSave(Recipe(title.trim(), category, time.trim(), servings.toIntOrNull() ?: 2, sections.map { it.copy(lines = it.lines.map(String::trim).filter(String::isNotBlank)) }, stepsText.lines().map(String::trim).filter(String::isNotBlank), notes.trim())) }, Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.buttonColors(containerColor = Green)) { Text("Save recipe", fontWeight = FontWeight.SemiBold) }
             }
         }
