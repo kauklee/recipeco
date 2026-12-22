@@ -98,7 +98,7 @@ internal fun saveRecipes(preferences: SharedPreferences, recipes: List<Recipe>) 
     preferences.edit().putString("recipes", array.toString()).apply()
 }
 
-internal data class RecipeTextExport(val recipe: Recipe, val category: FoodCategory)
+internal data class RecipeTextExport(val recipe: Recipe, val category: FoodCategory, val photoFile: String = "")
 
 private fun escapeText(value: String): String = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace("=", "%3D")
 private fun unescapeText(value: String): String = value.replace("%3D", "=", true).replace("%0A", "\n", true).replace("%0D", "\r", true).replace("%25", "%", true)
@@ -168,5 +168,52 @@ internal fun importRecipeText(text: String): RecipeTextExport {
     )
     val categoryColor = runCatching { Color(AndroidColor.parseColor(categoryFields["color"] ?: "#FFDDE6C9")) }.getOrDefault(Color(0xFFDDE6C9))
     val emoji = categoryFields["emoji"].orEmpty().ifBlank { "🍽️" }
-    return RecipeTextExport(recipe, FoodCategory(categoryName, categoryColor, emoji))
+    return RecipeTextExport(recipe, FoodCategory(categoryName, categoryColor, emoji), recipeFields["photoFile"].orEmpty())
 }
+
+internal fun normalizeArchivePath(path: String): String =
+    path.replace('\\', '/')
+        .split('/')
+        .filter { it.isNotEmpty() && it != "." }
+        .joinToString("/")
+
+internal fun isRecipeArchiveEntry(entryName: String): Boolean {
+    val normalized = normalizeArchivePath(entryName)
+    if (normalized.isEmpty()) return false
+    val segments = normalized.split('/')
+    if (segments.any { it == "__MACOSX" }) return false
+    val fileName = segments.last()
+    if (fileName.startsWith("._")) return false
+    if (fileName.equals("README.txt", ignoreCase = true)) return false
+    if (fileName.endsWith(".recipe.txt", ignoreCase = true)) return true
+    val inRecipesFolder = segments.dropLast(1).any { it.equals("recipes", ignoreCase = true) }
+    return inRecipesFolder && fileName.endsWith(".txt", ignoreCase = true)
+}
+
+internal fun resolveArchivePhotoPath(
+    recipeEntryName: String,
+    photoFile: String,
+    availableEntries: Set<String>
+): String? {
+    if (photoFile.isBlank()) return null
+    val rawPhotoPath = photoFile.replace('\\', '/')
+    if (rawPhotoPath.split('/').any { it == ".." }) return null
+    val normalizedPhoto = normalizeArchivePath(rawPhotoPath)
+    if (normalizedPhoto.isEmpty()) return null
+    if (normalizedPhoto in availableEntries) return normalizedPhoto
+
+    val recipeSegments = normalizeArchivePath(recipeEntryName).split('/')
+    val recipesFolderIndex = recipeSegments.dropLast(1).indexOfLast { it.equals("recipes", ignoreCase = true) }
+    if (recipesFolderIndex > 0) {
+        val prefix = recipeSegments.take(recipesFolderIndex).joinToString("/")
+        val prefixedPhoto = "$prefix/$normalizedPhoto"
+        if (prefixedPhoto in availableEntries) return prefixedPhoto
+    }
+    val recipeDir = recipeSegments.dropLast(1).joinToString("/")
+    if (recipeDir.isNotEmpty()) {
+        val siblingPhoto = "$recipeDir/$normalizedPhoto"
+        if (siblingPhoto in availableEntries) return siblingPhoto
+    }
+    return null
+}
+

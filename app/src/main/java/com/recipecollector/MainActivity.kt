@@ -6,11 +6,17 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -119,6 +125,93 @@ private fun writeRecipeArchive(context: Context, output: OutputStream, recipes: 
     }
 }
 
+private const val MAX_RECIPE_TEXT_BYTES = 5 * 1024 * 1024
+
+private data class ImportedRecipeEntry(val export: RecipeTextExport, val photoUri: String)
+private data class ZipImportResult(val recipes: List<ImportedRecipeEntry>, val skippedCount: Int)
+
+private fun persistPhoto(context: Context, input: InputStream): Uri? = runCatching {
+    val directory = File(context.filesDir, "recipe_photos").apply { mkdirs() }
+    val destination = File(directory, "recipe_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}.jpg")
+    destination.outputStream().use { output -> input.copyTo(output) }
+    if (destination.length() == 0L) {
+        destination.delete()
+        return null
+    }
+    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destination)
+}.getOrNull()
+
+private fun readBoundedUtf8(input: InputStream, maxBytes: Int = MAX_RECIPE_TEXT_BYTES): String {
+    val buffer = ByteArray(8192)
+    val output = ByteArrayOutputStream()
+    var total = 0
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > maxBytes) error("Recipe text file exceeds maximum supported size")
+        output.write(buffer, 0, read)
+    }
+    return output.toString(Charsets.UTF_8.name())
+}
+
+private fun readRecipeArchive(context: Context, sourceUri: Uri): ZipImportResult {
+    val tempZip = File.createTempFile("recipe_import_", ".zip", context.cacheDir)
+    return try {
+        context.contentResolver.openInputStream(sourceUri)?.use { input ->
+            FileOutputStream(tempZip).use { output -> input.copyTo(output) }
+        } ?: error("Unable to open the selected ZIP file")
+
+        ZipFile(tempZip).use { zip ->
+            val entriesByPath = linkedMapOf<String, ZipEntry>()
+            val enumeration = zip.entries()
+            while (enumeration.hasMoreElements()) {
+                val entry = enumeration.nextElement()
+                if (!entry.isDirectory) {
+                    val normalized = normalizeArchivePath(entry.name)
+                    if (normalized.isNotEmpty() && !normalized.startsWith("__MACOSX/")) {
+                        entriesByPath.putIfAbsent(normalized, entry)
+                    }
+                }
+            }
+
+            val recipeEntries = entriesByPath.filterKeys(::isRecipeArchiveEntry)
+            if (recipeEntries.isEmpty()) error("No recipe files found in the selected ZIP file")
+
+            val imported = mutableListOf<ImportedRecipeEntry>()
+            val persistedPhotos = mutableMapOf<String, String>()
+            var skipped = 0
+
+            recipeEntries.forEach { (entryPath, entry) ->
+                val parsed = runCatching {
+                    val text = zip.getInputStream(entry).use { readBoundedUtf8(it) }
+                    importRecipeText(text)
+                }.getOrNull()
+
+                if (parsed == null) {
+                    skipped++
+                } else {
+                    val photoEntryPath = resolveArchivePhotoPath(entryPath, parsed.photoFile, entriesByPath.keys)
+                    val resolvedPhotoUri = when {
+                        photoEntryPath != null -> persistedPhotos.getOrPut(photoEntryPath) {
+                            val photoEntry = entriesByPath.getValue(photoEntryPath)
+                            zip.getInputStream(photoEntry).use { persistPhoto(context, it)?.toString().orEmpty() }
+                        }
+                        parsed.photoFile.isNotBlank() -> ""
+                        else -> parsed.recipe.photoUri
+                    }
+                    imported += ImportedRecipeEntry(parsed, resolvedPhotoUri)
+                }
+            }
+
+            if (imported.isEmpty()) error("No valid recipes found in the selected ZIP file")
+            ZipImportResult(imported, skipped)
+        }
+    } finally {
+        tempZip.delete()
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { RecipeCollectorApp() } }
 }
@@ -175,6 +268,49 @@ private fun RecipeCollectorApp() {
             recipes = recipes.filterNot { it.title.equals(importedRecipe.title, true) && it.category.equals(importedRecipe.category, true) } + importedRecipe
             selectedRecipe = importedRecipe; selectedCategory = category.name; editing = false; toast = "Recipe imported"
         }.onFailure { toast = "Could not import recipe: ${it.localizedMessage.orEmpty()}" }
+    }
+    val scope = rememberCoroutineScope()
+    var importingZip by remember { mutableStateOf(false) }
+    val zipImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null && !importingZip) {
+            importingZip = true
+            scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { readRecipeArchive(appContext, uri) }
+                }
+                importingZip = false
+                result.onSuccess { archive ->
+                    var updatedCategories = categories
+                    var updatedRecipes = recipes
+                    archive.recipes.forEach { entry ->
+                        val existingCategory = updatedCategories.firstOrNull {
+                            it.name.equals(entry.export.category.name, ignoreCase = true)
+                        }
+                        val category = existingCategory ?: entry.export.category
+                        if (existingCategory == null) updatedCategories = updatedCategories + category
+                        val importedRecipe = entry.export.recipe.copy(
+                            category = category.name,
+                            photoUri = entry.photoUri
+                        )
+                        updatedRecipes = updatedRecipes.filterNot {
+                            it.title.equals(importedRecipe.title, true) &&
+                                it.category.equals(importedRecipe.category, true)
+                        } + importedRecipe
+                    }
+                    categories = updatedCategories
+                    recipes = updatedRecipes
+                    val count = archive.recipes.size
+                    val baseMessage = if (count == 1) "1 recipe imported" else "$count recipes imported"
+                    toast = if (archive.skippedCount > 0) {
+                        "$baseMessage (${archive.skippedCount} skipped)"
+                    } else {
+                        baseMessage
+                    }
+                }.onFailure {
+                    toast = "Could not import recipes: ${it.localizedMessage.orEmpty()}"
+                }
+            }
+        }
     }
     var ocrCallback by remember { mutableStateOf<((String) -> Unit)?>(null) }
     var showScanSource by remember { mutableStateOf(false) }
@@ -263,10 +399,22 @@ private fun RecipeCollectorApp() {
                             if (chosenRecipes.isNotEmpty()) zipExportLauncher.launch("selected_recipes.zip")
                         }
                     )
-                    else -> HomeScreen(categories, recipes, query, { query = it }, { selectedCategory = it }, { creatingCategory = true }, { selectedRecipe = it }, { selectedRecipe = null; editingPhoto = null; editing = true }, { importLauncher.launch(arrayOf("text/plain", "text/*")) }, {
-                        if (recipes.isEmpty()) toast = "There are no recipes to export"
-                        else { pendingZipRecipes = recipes; zipExportLauncher.launch("all_recipes.zip") }
-                    })
+                    else -> HomeScreen(
+                        categories = categories,
+                        recipes = recipes,
+                        query = query,
+                        onQuery = { query = it },
+                        onCategory = { selectedCategory = it },
+                        onAddCategory = { creatingCategory = true },
+                        onRecipe = { selectedRecipe = it },
+                        onAddRecipe = { selectedRecipe = null; editingPhoto = null; editing = true },
+                        onImportRecipe = { importLauncher.launch(arrayOf("text/plain", "text/*")) },
+                        onImportZip = { zipImportLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) },
+                        onExportAll = {
+                            if (recipes.isEmpty()) toast = "There are no recipes to export"
+                            else { pendingZipRecipes = recipes; zipExportLauncher.launch("all_recipes.zip") }
+                        }
+                    )
                 }
             }
         }
@@ -292,6 +440,20 @@ private fun RecipeCollectorApp() {
             containerColor = Cream
         )
     }
+    if (importingZip) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Importing recipes", color = Ink, fontWeight = FontWeight.Bold) },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    CircularProgressIndicator(color = Green, modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+                    Text("Reading recipes and photos from the ZIP file…", color = Muted, fontSize = 14.sp)
+                }
+            },
+            confirmButton = {},
+            containerColor = Cream
+        )
+    }
     if (creatingCategory) CategoryDialog(onDismiss = { creatingCategory = false }, onCreate = { name, color, emoji -> categories = categories + FoodCategory(name, color, emoji); creatingCategory = false })
 }
 
@@ -310,7 +472,19 @@ private fun SearchBar(value: String, onChange: (String) -> Unit) {
 }
 
 @Composable
-private fun HomeScreen(categories: List<FoodCategory>, recipes: List<Recipe>, query: String, onQuery: (String) -> Unit, onCategory: (String) -> Unit, onAddCategory: () -> Unit, onRecipe: (Recipe) -> Unit, onAddRecipe: () -> Unit, onImportRecipe: () -> Unit, onExportAll: () -> Unit) {
+private fun HomeScreen(
+    categories: List<FoodCategory>,
+    recipes: List<Recipe>,
+    query: String,
+    onQuery: (String) -> Unit,
+    onCategory: (String) -> Unit,
+    onAddCategory: () -> Unit,
+    onRecipe: (Recipe) -> Unit,
+    onAddRecipe: () -> Unit,
+    onImportRecipe: () -> Unit,
+    onImportZip: () -> Unit,
+    onExportAll: () -> Unit
+) {
     var showMenu by remember { mutableStateOf(false) }
     val screenWidth = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
     val categoryColumns = when { screenWidth >= 840 -> 5; screenWidth >= 600 -> 4; else -> 3 }
@@ -322,6 +496,7 @@ private fun HomeScreen(categories: List<FoodCategory>, recipes: List<Recipe>, qu
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         DropdownMenuItem(text = { Text("Export all recipes") }, onClick = { showMenu = false; onExportAll() })
                         DropdownMenuItem(text = { Text("Import recipe from text file") }, onClick = { showMenu = false; onImportRecipe() })
+                        DropdownMenuItem(text = { Text("Import recipes from ZIP file") }, onClick = { showMenu = false; onImportZip() })
                     }
                 }
             })
