@@ -11,6 +11,8 @@ A native Android recipe organizer built with Kotlin and Jetpack Compose.
 - Organize ingredients into named sections and check ingredients off while cooking.
 - Record cooking time, servings, step-by-step directions, and optional notes.
 - Add a photo to a recipe and show it at the top of its detail page; category recipe lists use a two-column square photo/name grid.
+- Export selected recipes or the full collection as a ZIP archive with recipe text files and available photos.
+- On tablets, recipe details show ingredients and directions in separate scrolling panes, with wider category and recipe grids.
 
 ## Build
 

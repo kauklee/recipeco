@@ -103,7 +103,7 @@ internal data class RecipeTextExport(val recipe: Recipe, val category: FoodCateg
 private fun escapeText(value: String): String = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace("=", "%3D")
 private fun unescapeText(value: String): String = value.replace("%3D", "=", true).replace("%0A", "\n", true).replace("%0D", "\r", true).replace("%25", "%", true)
 
-internal fun exportRecipeText(recipe: Recipe, category: FoodCategory?): String = buildString {
+internal fun exportRecipeText(recipe: Recipe, category: FoodCategory?, clearPhotoUri: Boolean = false, photoFile: String = ""): String = buildString {
     appendLine("RECIPE COLLECTOR TEXT EXPORT")
     appendLine("[Metadata]")
     appendLine("formatVersion=1")
@@ -119,7 +119,8 @@ internal fun exportRecipeText(recipe: Recipe, category: FoodCategory?): String =
     appendLine("cookingTime=${escapeText(recipe.time)}")
     appendLine("servings=${recipe.servings}")
     appendLine("notes=${escapeText(recipe.notes)}")
-    appendLine("photoUri=${escapeText(recipe.photoUri)}")
+    appendLine("photoUri=${escapeText(if (clearPhotoUri) "" else recipe.photoUri)}")
+    appendLine("photoFile=${escapeText(photoFile)}")
     recipe.sections.forEachIndexed { sectionIndex, section ->
         appendLine("[Ingredient Section ${sectionIndex + 1}]")
         appendLine("name=${escapeText(section.name)}")
